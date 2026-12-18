@@ -11,9 +11,8 @@ checks them at two distinct levels, which must not be conflated:
   may fail closed on drift.  This includes the open-ended top bracket: its
   lower bound must equal the preceding bracket's upper bound, so editing
   "超过960000元" to "超过950000元" is rejected.
-* Table II (经营所得) has no corresponding Lean tax function.  It is checked
-  only for row count, bracket continuity/strict increase and rate monotonicity;
-  it is NOT compared with any Lean constant.
+* For Table II (经营所得), this module checks the schedule structure, bracket
+  continuity and increasing rates without comparing them to Lean constants.
 
 The statutory tables contain only three columns (级数 / 全年应纳税所得额 /
 税率).  Quick-deduction numbers are enforcement rules, not part of the statute,
@@ -24,13 +23,9 @@ from __future__ import annotations
 import pathlib
 import re
 
-FEN_PER_YUAN = 100
+from tax_schedules import SCHEDULE_TITLES, schedule_brackets
 
-_TABLE_RE = re.compile(
-    r"个人所得税税率表([一二])（(综合所得|经营所得)适用）\s*\n"
-    r"(?P<body>(?:\|[^\n]*\n)+)"
-)
-_ROW_RE = re.compile(r"^\|\s*(\d+)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*\|\s*$")
+FEN_PER_YUAN = 100
 
 # x ≤ <boundary> then (x * <rate>) / 100 - <quick deduction>
 _BRACKET_RE = re.compile(
@@ -42,69 +37,20 @@ _FIRST_RE = re.compile(r"if\s*x\s*≤\s*(\d[\d_]*)\s*then\s*\(x\s*\*\s*(\d+)\)\s
 _LAST_RE = re.compile(r"else\s*\(x\s*\*\s*(\d+)\)\s*/\s*100\s*-\s*\d[\d_]*")
 
 
-_LOWER_RE = re.compile(r"超过\s*(\d[\d,]*)\s*元")
-_UPPER_RE = re.compile(r"(?:不超过|至)\s*(\d[\d,]*)\s*元")
-
-
-def _label_bounds(label: str) -> tuple[int, int | None]:
-    """Return ``(lower, upper)`` in yuan; ``upper=None`` means open-ended.
-
-    The first bracket reads "不超过X元" (lower 0, upper X), middle brackets
-    read "超过X元至Y元的部分" (lower X, upper Y), and the top bracket reads
-    "超过X元的部分" (lower X, upper None).  Keeping lower and upper separate
-    is what makes an edited top-bracket lower bound detectable: it must equal
-    the preceding bracket's upper bound.
-    """
-    lower_match = _LOWER_RE.search(label)
-    upper_match = _UPPER_RE.search(label)
-    if lower_match is None and upper_match is None:
-        raise ValueError(f"税表级距缺少金额: {label!r}")
-    lower = int(lower_match.group(1).replace(",", "")) if lower_match else 0
-    upper = int(upper_match.group(1).replace(",", "")) if upper_match else None
-    return lower, upper
-
-
 def parse_corpus_tables(root: pathlib.Path) -> dict[str, list[tuple[int, int]]]:
-    """Return ``(upper_bound_yuan, rate_percent)`` rows for both statutory tables.
-
-    Labels are validated while parsing: each bracket's lower bound must equal
-    the preceding bracket's upper bound, upper bounds must strictly increase,
-    and the final bracket must be open-ended.  This closes the gap where the
-    top bracket's lower bound ("超过960000元") used to go unchecked.
-    """
+    """Return (boundary in yuan, rate in percent) for both statutory tables."""
     raw = (root / "corpus" / "income_tax_law.md").read_text(encoding="utf-8")
     out: dict[str, list[tuple[int, int]]] = {}
-    for match in _TABLE_RE.finditer(raw):
-        kind = "comprehensive" if match.group(2) == "综合所得" else "business"
+    for kind, title, count in zip(("comprehensive", "business"), SCHEDULE_TITLES, (7, 5)):
+        try:
+            brackets = schedule_brackets(raw, title, count)
+        except (IndexError, ValueError) as exc:
+            raise ValueError(f"{kind}税率表级距不连续或表格格式错误: {exc}") from exc
         rows: list[tuple[int, int]] = []
-        previous_upper: int | None = None
-        for line in match.group("body").splitlines():
-            row = _ROW_RE.match(line.strip())
-            if row is None:
-                continue  # header | 级数 | ... and the |---| separator
-            lower, upper = _label_bounds(row.group(2))
-            if previous_upper is not None:
-                if lower != previous_upper:
-                    raise ValueError(
-                        f"{kind}税率表级距不连续: 第{len(rows) + 1}档下限 {lower}, "
-                        f"上一档上限 {previous_upper}"
-                    )
-                if upper is not None and upper <= previous_upper:
-                    raise ValueError(
-                        f"{kind}税率表级距未严格递增: 第{len(rows) + 1}档上限 {upper}, "
-                        f"上一档上限 {previous_upper}"
-                    )
-            # The top bracket is open-ended; reuse its lower bound as the
-            # representative upper bound to keep the public row shape stable.
-            rows.append((upper if upper is not None else lower, int(row.group(3))))
-            previous_upper = upper
-        if previous_upper is not None:
-            raise ValueError(
-                f"{kind}税率表最后一档应为开放区间（超过X元），实际有上限 {previous_upper}"
-            )
+        for upper, rate in brackets:
+            # The open-ended final row repeats the preceding upper bound.
+            rows.append((upper if upper is not None else rows[-1][0], rate))
         out[kind] = rows
-    if set(out) != {"comprehensive", "business"}:
-        raise ValueError(f"两张法定税率表必须同时有表体，实际解析到: {sorted(out)}")
     return out
 
 
@@ -134,8 +80,7 @@ def verify_income_tax_tables(root: pathlib.Path) -> int:
     """Check both corpus tables; return the total number of rows checked.
 
     Table I is cross-checked against Lean constants.  Table II is checked only
-    for structure, bracket continuity and monotonicity, because the repository
-    has no Lean tax function for business income.
+    for structure, bracket continuity and monotonicity in this check.
     """
     tables = parse_corpus_tables(root)
     comp = tables["comprehensive"]

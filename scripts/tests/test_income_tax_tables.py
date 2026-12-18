@@ -18,8 +18,9 @@ import income_tax_tables as tables  # noqa: E402
 class IncomeTaxTableTests(unittest.TestCase):
     def _sandbox(self) -> Path:
         tmp = Path(tempfile.mkdtemp())
-        shutil.copytree(ROOT / "corpus", tmp / "corpus")
-        shutil.copytree(ROOT / "CnLaw", tmp / "CnLaw")
+        for relative in ("corpus/income_tax_law.md", "CnLaw/Semantics/Economic/Taxation/IncomeTax.lean"):
+            (tmp / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / relative, tmp / relative)
         return tmp
 
     def test_corpus_tables_match_lean(self) -> None:
@@ -36,6 +37,29 @@ class IncomeTaxTableTests(unittest.TestCase):
             parsed["business"],
             [(30000, 5), (90000, 10), (300000, 20), (500000, 30), (500000, 35)],
         )
+
+    def test_invalid_bracket_shapes_and_numbering_are_rejected(self) -> None:
+        """Reject malformed rows before projecting them to boundary/rate pairs."""
+        source = (ROOT / "corpus" / "income_tax_law.md").read_text(encoding="utf-8")
+        changes = (
+            ("不超过36000元的", "超过36000元的"),
+            ("不超过30000元的", "超过30000元的"),
+            ("不超过36000元的", "超过1元至36000元的部分"),
+            ("超过30000元至90000元的部分", "超过30000元的部分"),
+            ("超过960000元的部分", "超过960000元的部分（最高按1000000元计）"),
+            ("个人所得税税率表二（经营所得适用）", "个人所得税税率表一（经营所得适用）"),
+            ("| 2 | 超过36000元至144000元的部分 | 10 |", "| 1 | 超过36000元至144000元的部分 | 10 |"),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            path = root / "corpus" / "income_tax_law.md"
+            path.parent.mkdir()
+            for original, replacement in changes:
+                with self.subTest(replacement=replacement):
+                    self.assertEqual(source.count(original), 1)
+                    path.write_text(source.replace(original, replacement, 1), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        tables.parse_corpus_tables(root)
 
     def test_drift_in_lean_rate_is_detected(self) -> None:
         tmp = self._sandbox()
@@ -128,7 +152,7 @@ class IncomeTaxTableTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
     def test_business_table_boundary_drift_is_detected(self) -> None:
-        """Table II has no Lean counterpart; its bracket chain is still checked."""
+        """Check Table II's bracket chain independently of the Lean model."""
         tmp = self._sandbox()
         try:
             p = tmp / "corpus" / "income_tax_law.md"
@@ -143,7 +167,7 @@ class IncomeTaxTableTests(unittest.TestCase):
             shutil.rmtree(tmp)
 
     def test_business_rate_monotonicity_is_detected(self) -> None:
-        """Monotonicity is the only rate check available for table II."""
+        """This gate checks rate monotonicity for Table II."""
         tmp = self._sandbox()
         try:
             p = tmp / "corpus" / "income_tax_law.md"
