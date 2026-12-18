@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import sys
@@ -18,6 +20,14 @@ import national_batch_audit as nba  # noqa: E402
 
 
 class StaticProofTests(unittest.TestCase):
+    def test_theorem_block_cache_preserves_doc_changes_and_isolates_results(self):
+        source = "/-- First -/ theorem proof : True := trivial\n"
+        rows = bdl._extract_theorem_blocks(source)
+        self.assertEqual(rows[0][2], "First")
+        rows.clear()
+        self.assertEqual(bdl._extract_theorem_blocks(source)[0][2], "First")
+        self.assertEqual(bdl._extract_theorem_blocks(source.replace("First", "Other"))[0][2], "Other")
+
     def test_proof_linkage(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -136,6 +146,85 @@ class StaticProofTests(unittest.TestCase):
 
 
 class UnifiedDefectLedgerTests(unittest.TestCase):
+    def test_conflict_theorem_attribute_layout_preserves_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            module = root / "CnLaw/Semantics/Economic/DemoLaw.lean"
+            module.parent.mkdir(parents=True)
+            name = "art12_penalty_inversion_witness"
+            for separator in ("\n", " ", ""):
+                with self.subTest(separator=separator):
+                    module.write_text(
+                        f"namespace Demo\n@[simp]{separator}theorem {name} : True := True.intro\nend Demo\n",
+                        encoding="utf-8",
+                    )
+                    rows = bdl.scan_deep_semantics_conflicts(root)
+                    self.assertEqual([row["lean_theorems"] for row in rows], [[f"Demo.{name}"]])
+
+    def test_conflict_theorem_documents_follow_public_declaration_positions(self):
+        prefix = 'def continued : String := "before' + "\\" + '\n    after"\n'
+        source = prefix + """namespace One
+/-! 第一节 -/ /-- 第一项核心缺陷定理。 -/ @[simp] theorem penalty_inversion_witness : True := True.intro
+/-- 私有观察，不作为立法缺陷入库。 -/
+@[simp] private theorem hidden_penalty_inversion : True := True.intro
+theorem afterPrivate : True := True.intro
+/-- 实现文档，旧规则会误挂在下一条定理上。 -/
+@[simp] def markedDef : Bool := true
+theorem afterDef : True := True.intro
+/-
+/-- 仅位于注释内的文档。 -/
+@[simp] theorem commented_penalty_inversion : True := True.intro
+-/ @[simp] theorem afterComment : True := True.intro
+def commentInString := "hello
+/- hello"
+/-- 多行字符串后的缺陷定理。 -/
+@[simp] theorem afterString_penalty_inversion : True := True.intro
+end One
+namespace Two
+/-! 第二节 -/
+/-- 第二项核心缺陷定理。 -/
+@[simp]
+theorem
+penalty_inversion_witness : True := True.intro
+end Two
+"""
+        self.assertEqual(
+            bdl._extract_theorem_blocks(source),
+            [
+                ("One.penalty_inversion_witness", "penalty_inversion_witness", "第一项核心缺陷定理。", "第一节"),
+                ("One.afterPrivate", "afterPrivate", "", "第一节"),
+                ("One.afterDef", "afterDef", "", "第一节"),
+                ("One.afterComment", "afterComment", "", "第一节"),
+                ("One.afterString_penalty_inversion", "afterString_penalty_inversion", "多行字符串后的缺陷定理。", "第一节"),
+                ("Two.penalty_inversion_witness", "penalty_inversion_witness", "第二项核心缺陷定理。", "第二节"),
+            ],
+        )
+
+    def test_trailing_block_comment_does_not_supply_theorem_docstring(self):
+        prefix = (
+            "namespace Demo\n"
+            "def unrelated : Nat := 0 /-\n"
+            "/-- 不作为立法缺陷入库。 -/\n"
+            "-/"
+        )
+        suffix = "\n@[simp] theorem art12_penalty_inversion_witness : True := True.intro\nend Demo\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            module = root / "CnLaw/Semantics/Economic/DemoLaw.lean"
+            module.parent.mkdir(parents=True)
+            for trailing, doc in (("", ""), (" /-- 真实说明。 -/", "真实说明。")):
+                with self.subTest(trailing=trailing):
+                    source = prefix + trailing + suffix
+                    module.write_text(source, encoding="utf-8")
+                    self.assertEqual(
+                        bdl._extract_theorem_blocks(source),
+                        [("Demo.art12_penalty_inversion_witness", "art12_penalty_inversion_witness", doc, "")],
+                    )
+                    rows = bdl.scan_deep_semantics_conflicts(root)
+                    self.assertEqual([row["lean_theorems"] for row in rows], [["Demo.art12_penalty_inversion_witness"]])
+                    if doc:
+                        self.assertEqual(rows[0]["summary_zh"], doc)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.ledger = bdl.build_ledger(ROOT)
@@ -146,14 +235,88 @@ class UnifiedDefectLedgerTests(unittest.TestCase):
         rendered_1 = bdl.render_ledger_json(ROOT)
         rendered_2 = bdl.render_ledger_json(ROOT)
         self.assertEqual(rendered_1, rendered_2)
+        self.assertNotIn("\r\n", rendered_1, "CRLF forbidden in rendered ledger")
+
+        # Topic PRs may add new deep_semantics_exposed findings without editing the global
+        # ledger hotspot; post-merge sync-status.yml refreshes results/unified_defects_ledger.json
+        # and runs strict `build_defect_ledger.py --check`.
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(bdl.main(["--check-topic"]), 0)
 
         committed = ROOT / bdl.LEDGER_OUTPUT_REL
         self.assertTrue(committed.is_file(), f"Missing {bdl.LEDGER_OUTPUT_REL}")
         raw = committed.read_bytes()
         self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM forbidden")
         self.assertNotIn(b"\r\n", raw, "CRLF forbidden")
-        self.assertEqual(raw.decode("utf-8"), rendered_1)
-        self.assertEqual(bdl.main(["--check"]), 0)
+        committed_doc = json.loads(raw.decode("utf-8"))
+        self.assertEqual(committed_doc.get("schema_version"), bdl.SCHEMA_VERSION)
+        cs = committed_doc["summary"]
+        self.assertEqual(
+            cs["confirmed_total"] + cs["candidate_to_review_total"],
+            cs["total_deduplicated"],
+        )
+        self.assertEqual(len(committed_doc["items"]), cs["total_deduplicated"])
+
+    def test_strict_check_mode_and_topic_isolation_in_sandbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sandbox = pathlib.Path(tmp)
+            ledger_path = sandbox / bdl.LEDGER_OUTPUT_REL
+            base_sha = "a" * 40
+
+            with patch.object(bdl, "ROOT", sandbox):
+                # Missing ledger fails closed in both strict and topic modes.
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(bdl.main(["--check"]), 1)
+                    self.assertEqual(bdl.main(["--check-topic"]), 1)
+
+                # Initial central sync writes a clean UTF-8/LF ledger passing strict --check.
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(bdl.main([]), 0)
+                raw = ledger_path.read_bytes()
+                self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "UTF-8 BOM forbidden")
+                self.assertNotIn(b"\r\n", raw, "CRLF forbidden")
+                base_ledger_text = raw.decode("utf-8")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(bdl.main(["--check"]), 0)
+                    self.assertEqual(bdl.main(["--check-topic"]), 0)
+
+                # Simulate a topic PR exposing a new conflict while leaving the global ledger untouched.
+                mod = sandbox / "CnLaw" / "Semantics" / "Economic" / "TopicConflictDemo.lean"
+                mod.parent.mkdir(parents=True)
+                mod.write_text(
+                    "/-!\n# 《示范专题法》第88条边界证明\n-/\n"
+                    "namespace CnLaw.Semantics.Economic.TopicConflictDemo\n"
+                    "/-- 核心缺陷定理：第 88 条临界点罚款上限倒挂。 -/\n"
+                    "theorem art88_penalty_inversion_witness : True := True.intro\n"
+                    "end CnLaw.Semantics.Economic.TopicConflictDemo\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+
+                # Strict --check (used by sync-status.yml) must still reject out-of-sync committed files.
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(bdl.main(["--check"]), 1)
+                self.assertIn("OUT OF SYNC", err.getvalue())
+
+                # Topic isolation must accept the untouched base ledger without hotspot edits.
+                with patch.object(bdl, "read_base_file", return_value=base_ledger_text):
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(bdl.main(["--check-topic"]), 0)
+                        self.assertEqual(bdl.check_topic_ledger(sandbox, base=base_sha), 0)
+
+                    # Hand-edited partial drift (neither base nor full fresh output) must fail closed.
+                    ledger_path.write_text('{"schema_version":"stale"}\n', encoding="utf-8", newline="\n")
+                    partial_err = io.StringIO()
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(partial_err):
+                        self.assertEqual(bdl.check_topic_ledger(sandbox, base=base_sha), 1)
+                    self.assertIn("Restore base", partial_err.getvalue())
+
+                    # Full regeneration (e.g. central sync commit) passes both strict and topic modes.
+                    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                        self.assertEqual(bdl.main([]), 0)
+                        self.assertEqual(bdl.main(["--check"]), 0)
+                        self.assertEqual(bdl.check_topic_ledger(sandbox, base=base_sha), 0)
 
     def test_two_bucket_partition_and_confirmed_taxonomy(self) -> None:
         s = self.summary
@@ -241,6 +404,62 @@ class UnifiedDefectLedgerTests(unittest.TestCase):
         ji_items = [e for e in self.items if "ji_static_audit" in e["source_channels"]]
         self.assertEqual(sum(1 for e in ji_items if e["has_lean_proof"]), 71)
         self.assertEqual(sum(1 for e in ji_items if not e["has_lean_proof"]), 9)
+
+    def test_human_readable_counterexamples_and_channel_labels(self) -> None:
+        for ch_meta in self.ledger["channels"].values():
+            self.assertNotIn("扫雷", ch_meta["zh"])
+        for e in self.items:
+            for field in ("title_zh", "summary_zh", "counterexample_zh"):
+                text = str(e.get(field) or "")
+                self.assertFalse(
+                    '{"' in text or "Z3 边界见证：{" in text,
+                    f"Raw JSON leaked into human-facing {field} for {e['id']}: {text[:120]}",
+                )
+            if e["source_channels"] == ["national_z3_300"] or e["source_channels"] == ["admin_regs_z3"]:
+                self.assertTrue(
+                    str(e.get("counterexample_zh") or "").startswith("反例情景："),
+                    f"Z3-only item missing Chinese counterexample: {e['id']}",
+                )
+
+        # Unit checks for fractional percentages and statutory rank wording
+        self.assertEqual(bdl._fmt_unit_value("1/8", "pct"), "12.5%")
+        self.assertEqual(bdl._fmt_unit_value("1/2", "pct"), "50%")
+        self.assertEqual(bdl._fmt_unit_value("3/200", "pct"), "1.5%")
+
+        same_rank = bdl._format_z3_witness_zh(
+            {
+                "admin_reconsideration_law_days": 60,
+                "special_law_days": 15,
+                "min_conflict_day": 16,
+                "max_conflict_day": 60,
+                "conflict_window_days": 45,
+            }
+        )
+        self.assertIn("《行政复议法》仍允许受理", same_rank)
+        self.assertNotIn("上位法", same_rank)
+
+        lower_reg = bdl._format_z3_witness_zh(
+            {
+                "admin_reconsideration_law_days": 60,
+                "special_reg_days": 15,
+                "min_conflict_day": 16,
+                "max_conflict_day": 60,
+                "conflict_window_days": 45,
+                "norm_level": "adminRegulation",
+            }
+        )
+        self.assertIn("上位法仍允许受理", lower_reg)
+
+        # Verify all 10 live Z3 witness schemas format cleanly without raw JSON or double-percent
+        for rel in ("results/national_300_z3/z3_findings.json", "results/admin_regs_z3/z3_findings.json"):
+            doc = json.loads((ROOT / rel).read_text(encoding="utf-8"))
+            for row in doc.get("findings", []):
+                w = bdl._parse_z3_witness(row.get("z3_witness"))
+                self.assertIsInstance(w, dict, f"Expected parsed witness dict for {row.get('id')}")
+                rendered = bdl._format_z3_witness_zh(w, str(row.get("kind", "")))
+                self.assertTrue(rendered.startswith("反例情景："))
+                self.assertNotIn("%%", rendered)
+                self.assertNotIn('{"', rendered)
 
     def test_channels_6_and_7_fail_closed_on_unverified_theorem(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

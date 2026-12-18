@@ -24,6 +24,7 @@ import verify  # noqa: E402
 class NativeTheoremInventoryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
+        verify.run_cmd(verify.lean_cmd("lake build CnLawNormVerify.Inventory"), display_output=False)
         cls.directory = tempfile.TemporaryDirectory()
         cls.root = Path(cls.directory.name)
         (cls.root / "CnLaw").mkdir()
@@ -67,7 +68,7 @@ end InventoryOuter
     @classmethod
     def compile_source(cls, path: Path) -> None:
         command = (
-            f"lake env lean -R {shlex.quote(verify.lean_file_path(cls.root))} "
+            f"lean -R {shlex.quote(verify.lean_file_path(cls.root))} "
             f"-o {shlex.quote(verify.lean_file_path(path.with_suffix('.olean')))} "
             f"{shlex.quote(verify.lean_file_path(path))}"
         )
@@ -80,9 +81,10 @@ end InventoryOuter
 
     def fixture_runner(self):
         # Put the fixture package before the real project's CnLaw package.
-        # Lake normally prepends the real package to an inherited LEAN_PATH.
+        # Both search roots are explicit. Use the pinned Lean directly.
         return verify.lean_cmd(
-            "lake env env LEAN_PATH=" + shlex.quote(verify.lean_file_path(self.root)) + " lean --stdin"
+            "env LEAN_PATH=" + shlex.quote(verify.lean_file_path(self.root) + ":" +
+                verify.lean_file_path(ROOT / ".lake/build/lib/lean")) + " lean -Dlinter.deprecated.module=false --stdin"
         )
 
     def collect(self, modules=None, *, replays=None, output=None):
@@ -95,6 +97,30 @@ end InventoryOuter
             contextlib.redirect_stdout(io.StringIO() if output is None else output),
         ):
             return verify.collect_native_theorems(modules or [self.module], replays)
+
+    def test_export_outside_designated_compatibility_modules_is_rejected(self) -> None:
+        path = self.root / "UnexpectedExport.lean"
+        path.write_text("""
+namespace Original
+theorem visible : True := True.intro
+end Original
+namespace Alias
+export Original (visible)
+end Alias
+""", encoding="utf-8")
+        self.compile_source(path)
+        with self.assertRaisesRegex(RuntimeError, "Command failed"):
+            self.collect(["UnexpectedExport"])
+
+    def test_builtin_module_deprecation_preserves_theorem_inventory(self) -> None:
+        path = self.root / "DeprecatedFixture.lean"
+        path.write_text("""
+deprecated_module "Use the successor fixture" (since := "2026-12-14")
+theorem stillAudited : True := True.intro
+""", encoding="utf-8")
+        self.compile_source(path)
+        public, _, _ = self.collect(["DeprecatedFixture"])
+        self.assertEqual(public, ["stillAudited"])
 
     def test_scoped_recursion_depth_and_other_options_are_allowed(self) -> None:
         path = self.root / "ScopedOptions.lean"
@@ -233,6 +259,19 @@ end
 
 
 class NativeInventoryPayloadTests(unittest.TestCase):
+    def test_ci_builds_the_inventory_helper_before_loading_it(self):
+        with patch.object(verify.sys, "platform", "linux"), patch.dict(verify.os.environ, CNLAW_NATIVE_INVENTORY="1"), \
+                patch.object(verify, "run_cmd", side_effect=["/a b/Inventory.so\n", "true"]) as run:
+            self.assertIs(verify.run_native_inventory_query("run_cmd pure ()", ["Example"]), True)
+            query, check = run.call_args_list
+            self.assertIn("+CnLawNormVerify.Inventory:dynlib", query.args[0][-1])
+            self.assertIn("--load-dynlib='/a b/Inventory.so'", check.args[0][-1])
+            self.assertIn("import Example", check.kwargs["input_text"])
+        with patch.object(verify.sys, "platform", "linux"), patch.dict(verify.os.environ, CNLAW_NATIVE_INVENTORY="1"), \
+                patch.object(verify, "run_cmd", return_value="unexpected output"):
+            with self.assertRaisesRegex(RuntimeError, "shared library"):
+                verify.run_native_inventory_query("ignored", ["Example"])
+
     def test_windows_paths_are_translated_for_wsl(self) -> None:
         self.assertEqual(
             verify.lean_file_path(PureWindowsPath(r"C:\Users\Example User\repo\CnLaw\AxiomAudit.lean"), platform="nt"),

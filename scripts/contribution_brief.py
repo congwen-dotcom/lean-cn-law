@@ -21,7 +21,7 @@ def milestones(text):
     section = None
     for line, raw in enumerate(text.splitlines(), 1):
         if raw.startswith("#"):
-            heading = re.match(r"^#### (M\d+\.\d+)", raw)
+            heading = re.match(r"^#### (M\d+\.\d+)", raw) or re.match(r"^### (第四阶段|Stage IV\b)", raw)
             section = heading[1] if heading else None
         if section and raw.startswith("- [ ] "):
             yield {"milestone": section, "line": line, "task": raw[6:].strip("*").split("**")[0]}
@@ -102,6 +102,7 @@ def fetch_queue(source, token):
     } }""" + ("}" if project else "")
     nodes, seen = [], set()
     cursor = None
+    expected_total = None
     while True:
         result, _ = _gh_request("POST", f"{API_BASE}/graphql", token,
                                 {"query": query, "variables": {"cursor": cursor}})
@@ -109,6 +110,10 @@ def fetch_queue(source, token):
             raise ValueError("incomplete GraphQL response")
         data = result["data"]
         page = (data["organization"]["projectV2"] if project else data["repository"])["items"]
+        if cursor is None:
+            expected_total = page["totalCount"]
+        elif page["totalCount"] != expected_total:
+            raise ValueError("queue changed during scan")
         nodes.extend(page["nodes"])
         info = page["pageInfo"]
         if not info["hasNextPage"]:
@@ -118,7 +123,7 @@ def fetch_queue(source, token):
             raise ValueError("invalid pagination")
         seen.add(cursor)
     key = "fullDatabaseId" if project else "url"
-    if len({node[key] for node in nodes}) != len(nodes) or len(nodes) != page["totalCount"]:
+    if len({node[key] for node in nodes}) != len(nodes) or len(nodes) != expected_total:
         raise ValueError("queue changed during scan")
     return nodes
 

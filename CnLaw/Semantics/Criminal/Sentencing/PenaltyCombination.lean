@@ -1,3 +1,4 @@
+import CnLaw.Kernel.LegalModel
 import CnLaw.Kernel.LegalModel.Attributes
 import CnLaw.Semantics.Criminal.Sentencing.FixedTermCombination
 
@@ -6,6 +7,39 @@ Input components are individual sentences already pronounced, in full months.
 Principal and additional sentences have separate execution rules. -/
 namespace CnLaw.Semantics.CriminalPenaltyCombination
 open CriminalLaw
+
+open CnLaw
+
+/- 刑法修正案（十二）后文本，2024-03-01 施行。原文见 corpus/criminal_law_general.md。 -/
+
+@[legal_source] def art38 : LawSource.SourceText where
+  provision := ⟨.registered "cn_08_001", "2023-12-29", 38, "1"⟩
+  quotation := "管制的期限，为三个月以上二年以下。"
+
+@[legal_source] def art42 : LawSource.SourceText where
+  provision := ⟨.registered "cn_08_001", "2023-12-29", 42, "1"⟩
+  quotation := "拘役的期限，为一个月以上六个月以下。"
+
+@[legal_source] def art45 : LawSource.SourceText where
+  provision := ⟨.registered "cn_08_001", "2023-12-29", 45, "1"⟩
+  quotation := "有期徒刑的期限，除本法第五十条、第六十九条规定外，为六个月以上十五年以下。"
+
+@[legal_source] def art69p1 : LawSource.SourceText where
+  provision := ⟨.registered "cn_08_001", "2023-12-29", 69, "1"⟩
+  quotation := "判决宣告以前一人犯数罪的，除判处死刑和无期徒刑的以外，应当在总和刑期以下、数刑中最高刑期以上，酌情决定执行的刑期，但是管制最高不能超过三年，拘役最高不能超过一年，有期徒刑总和刑期不满三十五年的，最高不能超过二十年，总和刑期在三十五年以上的，最高不能超过二十五年。"
+
+@[legal_source] def art69p2 : LawSource.SourceText where
+  provision := ⟨.registered "cn_08_001", "2023-12-29", 69, "2"⟩
+  quotation := "数罪中有判处有期徒刑和拘役的，执行有期徒刑。数罪中有判处有期徒刑和管制，或者拘役和管制的，有期徒刑、拘役执行完毕后，管制仍须执行。"
+
+@[legal_source] def art69p3 : LawSource.SourceText where
+  provision := ⟨.registered "cn_08_001", "2023-12-29", 69, "3"⟩
+  quotation := "数罪中有判处附加刑的，附加刑仍须执行，其中附加刑种类相同的，合并执行，种类不同的，分别执行。"
+
+@[legal_source] def art99 : LawSource.SourceText where
+  provision := ⟨.registered "cn_08_001", "2023-12-29", 99, "1"⟩
+  quotation := "本法所称以上、以下、以内，包括本数。"
+
 
 @[legal_auxiliary "第69条死刑执行方式的两种形态标记，不表示具体案件是否判处死刑"]
 inductive CapitalMode where | immediate | suspended deriving DecidableEq, Repr
@@ -33,15 +67,23 @@ structure CountSentence where
   additional : List Additional
   deriving Repr
 
-@[legal_auxiliary "主刑输入的合法性判定，仅校验区间约束，不作法律定性"]
-def validPrincipal : Principal → Bool
+@[legal_model] def validPrincipal : Principal → Bool
   | .fixed n => decide (6 ≤ n ∧ n ≤ 180)
   | .detention n => decide (1 ≤ n ∧ n ≤ 6)
   | .control n => decide (3 ≤ n ∧ n ≤ 24)
   | .life | .death _ => true
 
-@[legal_auxiliary "并罚输入记录的合法性判定，仅校验区间约束"]
-def validCount (s : CountSentence) : Bool :=
+@[legal_model] def validPrincipalModel : LegalModel (Principal → Bool) :=
+  ⟨{ source := art42
+     methods := [.literal, .systematic]
+     conclusion := "按整月核对单罪拘役一至六月、普通有期徒刑六至一百八十月、管制三至二十四月。"
+     scopeNote := "排除第50条转换与第69条合并后的刑期。死刑与无期仅作输入标记，不审查判处条件。"
+     supporting := [⟨art45, .relatedProvision, "普通有期徒刑的范围和例外。"⟩,
+       ⟨art38, .relatedProvision, "单罪管制期限。"⟩,
+       ⟨art99, .relatedProvision, "上下限包含本数。"⟩] },
+   validPrincipal⟩
+
+@[legal_model] def validCount (s : CountSentence) : Bool :=
   match s.principal with | some p => validPrincipal p | none => !s.additional.isEmpty
 
 /-- Optional interval for one kind. A singleton keeps its individual term;
@@ -52,9 +94,11 @@ def boundedRange (terms : List Nat) (cap : Nat → Nat) : Option SentenceRange :
   if terms.isEmpty then none
   else some ⟨terms.foldr Nat.max 0, min terms.sum (cap terms.sum)⟩
 
+@[legal_auxiliary "仅核对列表区间的端点、非空性或给定上限下的计算，不决定刑种适用"]
 theorem empty_range_iff (xs : List Nat) (cap : Nat → Nat) :
     boundedRange xs cap = none ↔ xs = [] := by cases xs <;> simp [boundedRange]
 
+@[legal_auxiliary "仅核对列表区间的端点、非空性或给定上限下的计算，不决定刑种适用"]
 theorem finite_range_spec {xs : List Nat} {cap : Nat → Nat} {r : SentenceRange}
     (accepted : boundedRange xs cap = some r) (n : Nat) :
     (r.lowerMonths ≤ n ∧ n ≤ r.upperMonths) ↔
@@ -65,6 +109,7 @@ theorem finite_range_spec {xs : List Nat} {cap : Nat → Nat} {r : SentenceRange
   · cases accepted
     simp [longest_le_iff, Nat.le_min]
 
+@[legal_auxiliary "仅核对列表区间的端点、非空性或给定上限下的计算，不决定刑种适用"]
 theorem finite_range_nonempty {xs : List Nat} {cap : Nat → Nat} {r : SentenceRange}
     (accepted : boundedRange xs cap = some r) (withinCap : ∀ n ∈ xs, n ≤ cap xs.sum) :
     r.lowerMonths ≤ r.upperMonths := by
@@ -74,6 +119,7 @@ theorem finite_range_nonempty {xs : List Nat} {cap : Nat → Nat} {r : SentenceR
   · cases accepted
     exact Nat.le_min.mpr ⟨longest_le_sum xs, (longest_le_iff xs _).mpr withinCap⟩
 
+@[legal_auxiliary "仅核对列表区间的端点、非空性或给定上限下的计算，不决定刑种适用"]
 theorem fixed_range_agrees {xs : List Nat} {r : SentenceRange}
     (h : art69FixedTermRange xs = some r) :
     boundedRange xs art69CapMonths = some r := by
@@ -85,6 +131,7 @@ theorem fixed_range_agrees {xs : List Nat} {r : SentenceRange}
     | cons a rest => simpa [boundedRange] using h
   · contradiction
 
+@[legal_auxiliary "仅核对列表区间的端点、非空性或给定上限下的计算，不决定刑种适用"]
 theorem caps_for_detention_control (n m : Nat) :
     (boundedRange [n,m] (fun _ => 12)).map SentenceRange.upperMonths = some (min (n+m) 12) ∧
     (boundedRange [n,m] (fun _ => 36)).map SentenceRange.upperMonths = some (min (n+m) 36) := by
@@ -105,8 +152,7 @@ inductive PrincipalPlan where
   | finite (custody : Option Custody) (subsequentControl : Option SentenceRange)
   deriving Repr, DecidableEq
 
-@[legal_auxiliary "按第69条吸收与限制加重规则计算执行区间的纯函数"]
-def principalPlan (ps : List Principal) : PrincipalPlan :=
+@[legal_model] def principalPlan (ps : List Principal) : PrincipalPlan :=
   let deaths := ps.filterMap fun | .death mode => some mode | _ => none
   if !deaths.isEmpty then .capital deaths
   else if ps.contains .life then .life
@@ -119,12 +165,27 @@ def principalPlan (ps : List Principal) : PrincipalPlan :=
       | none => (boundedRange detention (fun _ => 12)).map Custody.detention
     .finite custody (boundedRange control (fun _ => 36))
 
+@[legal_model] def principalPlanModel : LegalModel (List Principal → PrincipalPlan) :=
+  ⟨{ source := art69p2
+     methods := [.literal, .systematic]
+     conclusion := "有期徒刑与拘役并存时仅执行有期徒刑。管制另算，待有期徒刑或拘役执行完毕后执行。"
+     scopeNote := "限宣判前数罪、单罪刑期已核定。死刑和无期分支仅按重刑优先标记退出有限区间计算，该优先顺序是模型假定，不推导实际执行结果。"
+     supporting := [⟨art69p1, .relatedProvision, "以最高单刑和总和限定裁量区间，拘役封顶12月、管制36月，有期徒刑总和以420月为界分别封顶240或300月。"⟩,
+       ⟨art99, .relatedProvision, "包含区间端点，不选定实际执行月数。"⟩] },
+   principalPlan⟩
+
 /-- Art. 69(3) classification step. The group retains all orders of this
 kind for combined execution; different categories have separate groups.
 Property-enforcement rules are applied to the resulting orders separately. -/
-@[legal_auxiliary "按附加刑种类分组的纯列表运算"]
-def additionalGroup (orders : List Additional) (k : AdditionalKind) : List Additional :=
+@[legal_model] def additionalGroup (orders : List Additional) (k : AdditionalKind) : List Additional :=
   orders.filter fun a => a.kind == k
+
+@[legal_model] def additionalGroupModel : LegalModel (List Additional → AdditionalKind → List Additional) :=
+  ⟨{ source := art69p3
+     methods := [.literal, .systematic]
+     conclusion := "保留每项附加刑，同种归并、异种分别执行。"
+     scopeNote := "仅按种类分组，不计算执行金额或期限。" },
+   additionalGroup⟩
 
 @[legal_auxiliary "数罪并罚完整计划的字段容器，不含个案事实"]
 structure Plan where
@@ -134,8 +195,7 @@ structure Plan where
 
 /-- Only nonempty categories are emitted. Each order stays in exactly its
 own category regardless of the principal plan. -/
-@[legal_auxiliary "由刑期记录汇编执行计划的纯函数，输入非法时返回 none"]
-def plan (counts : List CountSentence) : Option Plan :=
+@[legal_model] def plan (counts : List CountSentence) : Option Plan :=
   if counts.length < 2 || !(counts.all validCount) then none
   else
     let orders := counts.flatMap CountSentence.additional
@@ -143,6 +203,15 @@ def plan (counts : List CountSentence) : Option Plan :=
       (fun k => !(additionalGroup orders k).isEmpty)
     some ⟨principalPlan (counts.filterMap CountSentence.principal),
           kinds.map (fun k => (k, additionalGroup orders k))⟩
+
+@[legal_model] def planModel : LegalModel (List CountSentence → Option Plan) :=
+  ⟨{ source := art69p1
+     methods := [.literal, .systematic]
+     conclusion := "至少两罪且各项输入有效时，分别汇编主刑与附加刑。"
+     scopeNote := "空记录或超出模型范围返回 none，不据此判断裁判效力。"
+     supporting := [⟨art69p2, .relatedProvision, "主刑吸收和管制后续执行。"⟩,
+       ⟨art69p3, .relatedProvision, "附加刑继续执行。"⟩] },
+   plan⟩
 
 theorem plan_invalid_iff (counts : List CountSentence) :
     plan counts = none ↔ counts.length < 2 ∨ ∃ c ∈ counts, validCount c = false := by
@@ -201,14 +270,9 @@ theorem principal_months_six_against_ten :
       .finite (some (.fixed ⟨6, 6⟩)) none ∧
     6 ≤ (10 : Nat) ∧ 10 ≤ (11 : Nat) := by decide
 
-/-! ### 第69条第2款：有期徒刑吸收拘役的“增加一罪反减刑”边界
-
-对应全国性法律语义扫雷刑法分册留存线索（#448 条目3，跨模型交叉复核）：
-“数罪中有判处有期徒刑和拘役的，执行有期徒刑。” 拘役并罚依本条前段最高一年，
-而有期徒刑法定下限为六个月；当数条拘役并罚上限高于所判处有期徒刑时，
-在同一判决中额外认定一条较轻的有期徒刑罪，会使吸收规则抹去拘役并罚区间，
-导致决定执行刑期的上限下降。以下只刻画法律允许区间的上限，区间内的具体
-刑期仍由法院酌定（见 `finite_range_spec`），本模型不替法院选点。-/
+/-! ### 第69条第2款：两项等长拘役与一项有期徒刑的月数上限
+#448 条目3。仅比较已判主刑的区间上端，不比较刑种轻重或实际服刑时间。
+不涉及管制、死刑、无期、折抵或另行计期。 -/
 
 /-- 从有限自由刑计划中取出决定执行刑期的上限（月）。无期徒刑、死刑及
 无自由刑计划没有有限月数上限，返回 `none`。 -/
@@ -238,7 +302,7 @@ theorem added_fixed_absorbs_pair_detention (m f : Nat)
   simp [custodyUpperMonths, principalPlan, boundedRange, hcap,
     Nat.min_eq_left (show f ≤ 240 by omega)]
 
-/-- **责任倒挂（#448 条目3）**：当有期徒刑 `f` 短于两条拘役的并罚上限 `2 * m` 时，
+/-- **月数上限下降（#448 条目3）**：当有期徒刑 `f` 短于两条拘役的并罚上限 `2 * m` 时，
 增加这一条有期徒刑罪反而使决定执行刑期的上限从 `2 * m` 降为 `f`。
 这是吸收规则与拘役并罚上限、有期徒刑下限三档区间交叉的必然结果，
 不是法院酌定造成的：法院在各自区间内取点也无法消除上限的反向移动。 -/
@@ -261,12 +325,9 @@ theorem art69_absorption_twelve_to_six :
     added_fixed_absorbs_pair_detention 6 6 (by omega) (by omega) (by omega) (by omega),
     by omega⟩
 
-/-- 裁量留白与制度选择：吸收规则本身是第69条第2款的明文，区间端点由法律给定；
-是否通过“限制吸收 / 并科下限”修法消除倒挂属于立法与司法解释判断。模型只证成
-在现行文义下上限反向移动这一可复算事实，不代替机关决定采取何种补丁。 -/
+/-- 固定算例：仅把现行结果与两个上限取最大值的假设算式比较。
+该算式不是现行规则，也未证明任何替代制度的一般效果。 -/
 theorem art69_absorption_constructive_leave :
-    -- 同一组罪，两种执行口径：现行吸收口径上限为 6；
-    -- 若改为“并科取较长者”口径，则上限至少为两拘役的并罚上限 12，倒挂消失。
     let absorbed := custodyUpperMonths
       (principalPlan [.fixed 6, .detention 6, .detention 6])
     let cumulative := max 6 (2 * 6)

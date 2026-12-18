@@ -35,24 +35,56 @@ class VerifyAllTests(unittest.TestCase):
         self.assertEqual(local, [
             ("scripts/sync_registry.py", "--check-topic"),
             ("scripts/build_defect_ledger.py", "--check-topic"),
-            ("scripts/build_site.py", "--check-topic"),
+            ("scripts/build_site.py", "--check-topic", "--check-links"),
+            ("scripts/check_time_period_hygiene.py", "--check-topic"),
             ("scripts/search_boundaries.py", "--check"),
             ("scripts/sync_contributors.py", "--check"),
             ("scripts/check_department_builds.py",),
             ("scripts/verify.py",),
             ("scripts/verify_national.py",),
+            ("scripts/verify_norm_verify_audit.py",),
         ])
         self.run.reset_mock()
         workflow = (verify_all.ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        with patch.dict(os.environ, GITHUB_EVENT_NAME="push"):
-            for line in workflow.splitlines():
-                _, found, args = line.partition("python3 scripts/verify_all.py ")
-                if found:
-                    self.assertEqual(verify_all.main(args.split()), 0)
-        self.assertEqual(self.commands(), local[:2] + [
-            ("scripts/build_skeleton.py",),
-            ("scripts/build_site.py", "--exclude-phase3"),
-        ] + local[2:])
+        from verification import run_ci_workers
+        # Record the actual commands delegated to the core worker. They
+        # must expand to the same checks as their local counterparts.
+        run_ci_workers.check_repository()
+        delegated = self.commands()
+        for light in (True, False):
+            self.run.reset_mock()
+            with patch.dict(os.environ, GITHUB_EVENT_NAME="push"):
+                for step in workflow.split("      - name:"):
+                    if "steps.changes.outputs.docs_only == 'true'" in step and not light:
+                        continue
+                    if "steps.changes.outputs.docs_only != 'true'" in step and light:
+                        continue
+                    if "run_ci_workers.py core " in step:
+                        for script, *args in delegated:
+                            self.assertEqual(script, "scripts/verify_all.py")
+                            self.assertEqual(verify_all.main(args), 0)
+                    for line in step.splitlines():
+                        _, found, args = line.partition("python3 scripts/verify_all.py ")
+                        if found:
+                            self.assertEqual(verify_all.main(args.split()), 0)
+            generated = [
+                ("scripts/build_skeleton.py",),
+                ("scripts/build_site.py", "--exclude-phase3"),
+            ]
+            observed = self.commands()
+            if light:
+                self.assertCountEqual(observed[:2], local[:2])
+                self.assertEqual(observed[2:4], generated)
+                self.assertCountEqual(observed[4:], local[2:6])
+            else:
+                self.assertEqual(observed[:2], generated)
+                self.assertCountEqual(observed[2:4], local[:2])
+                self.assertCountEqual(observed[4:8], local[2:6])
+                self.assertEqual(observed[8:], local[6:-3] + [
+                    ("scripts/verify.py", "--external-regressions"),
+                    ("scripts/verify_national.py",),
+                    ("scripts/verify_norm_verify_audit.py",),
+                ])
         self.git.assert_not_called()
 
     def test_local_base_is_explicit_and_forwarded_only_to_topic_checks(self) -> None:
@@ -63,10 +95,11 @@ class VerifyAllTests(unittest.TestCase):
             cwd=verify_all.ROOT, text=True,
         )
         self.assertEqual([cmd[0] for cmd in self.commands() if "--base" in cmd],
-                         ["scripts/sync_registry.py", "scripts/build_defect_ledger.py", "scripts/build_site.py"])
+                         ["scripts/sync_registry.py", "scripts/build_defect_ledger.py",
+                          "scripts/build_site.py", "scripts/check_time_period_hygiene.py"])
         for cmd in self.commands():
             if "--check-topic" in cmd:
-                self.assertEqual(cmd[2:], ("--base", "a" * 40))
+                self.assertEqual(cmd[-2:], ("--base", "a" * 40))
         self.run.reset_mock()
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as missing:
             verify_all.main([])
@@ -83,10 +116,28 @@ class VerifyAllTests(unittest.TestCase):
                  cwd=verify_all.ROOT, text=True)
             for n in (2, 1, 2, 1)
         ])
-        self.assertEqual(self.commands()[:3], [
-            (f"scripts/{script}", "--check-topic", "--base", "a" * 40)
-            for script in ("sync_registry.py", "build_defect_ledger.py", "build_site.py")
+        self.assertCountEqual(self.commands()[:2], [
+            ("scripts/sync_registry.py", "--check-topic", "--base", "a" * 40),
+            ("scripts/build_defect_ledger.py", "--check-topic", "--base", "a" * 40),
         ])
+        self.assertCountEqual(self.commands()[2:], [
+            ("scripts/build_site.py", "--check-topic", "--check-links", "--base", "a" * 40),
+            ("scripts/check_time_period_hygiene.py", "--check-topic", "--base", "a" * 40),
+            ("scripts/search_boundaries.py", "--check"),
+            ("scripts/sync_contributors.py", "--check"),
+        ])
+
+    def test_parallel_ci_checks_require_every_result(self):
+        with patch.dict(os.environ, GITHUB_EVENT_NAME="push"):
+            for stage in ("topic", "checks"):
+                commands = verify_all.STAGES[stage]
+                for failed, *_ in commands:
+                    self.run.reset_mock()
+                    def run(cmd, cwd):
+                        return subprocess.CompletedProcess(cmd, 7 if cmd[1] == f"scripts/{failed}" else 0)
+                    self.run.side_effect = run
+                    self.assertEqual(verify_all.main(["--ci", "--stage", stage]), 7)
+                    self.assertEqual(self.run.call_count, len(commands))
 
     def test_dispatched_wall_check_uses_single_parent(self) -> None:
         self.git.return_value = "c" * 40 + "\n"
